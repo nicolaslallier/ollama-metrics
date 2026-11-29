@@ -593,6 +593,55 @@ func refreshModelMetrics(data []byte) (int, error) {
 	return len(ps.Models), nil
 }
 
+// metadataClient fetches /api/ps and /api/tags. Unlike upstreamClient it has a
+// timeout: those calls run inside a scrape, and a hung Ollama must not hang
+// /metrics with it.
+var metadataClient = &http.Client{Timeout: 5 * time.Second}
+
+// primeTokenCounters creates the token counters of every model an /api/tags
+// payload lists, at 0. A counter child is otherwise born on its model's first
+// request, already holding that request's tokens, and rate()/increase() only
+// count increases between two samples of a series: the first request after
+// every restart of this proxy (and of every model never used before) would be
+// missing from every rate panel. Add(0) leaves an existing child untouched.
+func primeTokenCounters(data []byte) (int, error) {
+	var tags modelsResponse
+	if err := json.Unmarshal(data, &tags); err != nil {
+		return 0, err
+	}
+	for _, m := range tags.Models {
+		name := m.Name
+		if name == "" {
+			name = m.Model
+		}
+		if name == "" {
+			continue
+		}
+		name = ensureModelTag(name)
+		promptTokens.WithLabelValues(name).Add(0)
+		generatedTokens.WithLabelValues(name).Add(0)
+	}
+	return len(tags.Models), nil
+}
+
+// refreshInstalledModels primes the token counters from upstream's /api/tags.
+func refreshInstalledModels(upstreamAddr string) {
+	resp, err := metadataClient.Get(upstreamAddr + "/api/tags")
+	if err != nil {
+		log.Printf("ERROR fetching /api/tags: %v", err)
+		return
+	}
+	data, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		log.Printf("ERROR fetching /api/tags: HTTP %d", resp.StatusCode)
+		return
+	}
+	if _, err := primeTokenCounters(data); err != nil {
+		log.Printf("ERROR parsing /api/tags response: %v", err)
+	}
+}
+
 // streamNative forwards a native /api/generate or /api/chat response chunk by
 // chunk, buffering it for the token accounting done once the stream ends.
 func streamNative(w http.ResponseWriter, body io.Reader, st *requestStats, sanitizeUTF8Responses bool, method, path string) bytes.Buffer {
@@ -748,6 +797,10 @@ func newMuxWithConfig(upstreamAddr string, cfg proxyConfig) *http.ServeMux {
 		} else {
 			log.Printf("ERROR refreshing model metrics: %v", err)
 		}
+
+		// Installed models get their token counters at 0 before their first
+		// request, so that request is counted by rate() (see primeTokenCounters).
+		refreshInstalledModels(upstreamAddr)
 
 		// Serve metrics using the standard Prometheus handler
 		promhttp.Handler().ServeHTTP(w, r)
@@ -1038,6 +1091,8 @@ func main() {
 			log.Printf("ERROR parsing /api/ps response at startup: %v", err)
 		}
 	}
+
+	refreshInstalledModels(upstreamAddr)
 
 	requestOverrides, err := parseRequestOverrides()
 	if err != nil {

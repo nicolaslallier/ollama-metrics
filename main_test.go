@@ -198,7 +198,7 @@ func newStubUpstream(t *testing.T) *stubUpstream {
 	mux.HandleFunc("/api/tags", func(w http.ResponseWriter, r *http.Request) {
 		stub.record(r)
 		w.Header().Set("Content-Type", "application/json")
-		io.WriteString(w, `{"models":[{"name":"stub-loaded","model":"stub-loaded","size_vram":1048576}]}`)
+		io.WriteString(w, `{"models":[{"name":"stub-loaded","model":"stub-loaded","size_vram":1048576},{"name":"stub-installed:7b","model":"stub-installed:7b","size":1048576}]}`)
 	})
 
 	stub.Server = httptest.NewServer(mux)
@@ -822,6 +822,39 @@ func TestHistogramSeriesAppearOnlyAfterTraffic(t *testing.T) {
 		mustSample(t, after, "ollama_request_duration_seconds"+suffix, labels...)
 		mustSample(t, after, "ollama_time_to_first_token_seconds"+suffix, labels...)
 		mustSample(t, after, "ollama_time_per_token_seconds"+suffix, `model="`+tagged+`"`)
+	}
+}
+
+// TestInstalledModelCountersStartAtZero checks that every model /api/tags lists
+// has its token counters exported at 0 before any traffic. A counter that is
+// born on its first request starts at that request's value, and rate() and
+// increase() never see the jump from "absent" to it: the first request after
+// each restart of the proxy would otherwise vanish from every rate panel.
+func TestInstalledModelCountersStartAtZero(t *testing.T) {
+	proxy, _ := newProxy(t)
+	const model = "stub-installed:7b"
+	label := `model="` + model + `"`
+
+	before := scrape(t, proxy)
+	for _, name := range []string{"ollama_generated_tokens_total", "ollama_prompt_tokens_total"} {
+		if v := mustSample(t, before, name, label); v != 0 {
+			t.Fatalf("%s{%s} = %v before any traffic, want 0", name, label, v)
+		}
+	}
+
+	post(t, proxy, "/api/chat", fmt.Sprintf(`{"model":%q,"messages":[],"stream":true}`, model), nil)
+
+	after := scrape(t, proxy)
+	if v := mustSample(t, after, "ollama_generated_tokens_total", label); v != stubGeneratedTokens {
+		t.Errorf("generated tokens = %v, want %d", v, stubGeneratedTokens)
+	}
+	if v := mustSample(t, after, "ollama_prompt_tokens_total", label); v != stubPromptTokens {
+		t.Errorf("prompt tokens = %v, want %d", v, stubPromptTokens)
+	}
+	// Priming must not re-add anything on a later scrape.
+	again := scrape(t, proxy)
+	if v := mustSample(t, again, "ollama_generated_tokens_total", label); v != stubGeneratedTokens {
+		t.Errorf("generated tokens after a second scrape = %v, want %d", v, stubGeneratedTokens)
 	}
 }
 
